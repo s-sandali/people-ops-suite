@@ -17,6 +17,7 @@ import meet_app.authorization;
 import meet_app.calendar;
 import meet_app.database;
 import meet_app.driveservice;
+import meet_app.echobackend;
 import meet_app.people;
 import meet_app.playback;
 import meet_app.sales;
@@ -1056,6 +1057,216 @@ service http:InterceptableService / on new http:Listener(9090) {
             dryRun,
             meetings: items,
             nextAfterMeetingId: candidates.length() == 'limit ? candidates[candidates.length() - 1].meetingId : ()
+        };
+    }
+
+    # Erase everything kept about a customer's meetings once their Account is deleted in
+    # Salesforce, for SALES_ADMIN only.
+    #
+    # For every meeting linked to the Account that has ended, in this order:
+    # 1. its recordings, transcripts and smart notes are deleted from Drive (permanently);
+    # 2. echo-backend erases its MEDDPICC analysis and transcript copy, plus the proposals,
+    #    approvals and snapshots of the Account's Opportunities;
+    # 3. the meeting's rows are deleted here.
+    # A step that fails stops that meeting there, so nothing it still needs is lost, and the
+    # meeting is reported with the step that failed. Running the purge again from
+    # `afterMeetingId = 0` retries it: every step is safe to repeat.
+    #
+    # Salesforce itself is not touched: deleting the Account there already deleted its
+    # Opportunities and the call activities that link to the files. Meetings that have not
+    # ended are left in place and counted in `upcomingMeetings`.
+    #
+    # Works in small batches so one call stays well under the Choreo gateway's 60-second cap:
+    # repeat with `afterMeetingId = nextAfterMeetingId` until it is absent. A DRY RUN by
+    # default; pass `dryRun=false` to delete.
+    #
+    # + id - Salesforce Account Id (15 or 18 characters; a 15-character id is matched as its
+    # 18-character form)
+    # + dryRun - When true (the default), only report what would be deleted
+    # + 'limit - Most meetings per batch (1-10)
+    # + afterMeetingId - Cursor from the previous batch
+    # + return - AccountPurgeResponse|Forbidden|BadRequest|InternalServerError|ServiceUnavailable
+    resource function post accounts/[string id]/purge(http:RequestContext ctx, boolean dryRun = true,
+            int 'limit = 5, int afterMeetingId = 0)
+        returns AccountPurgeResponse|http:Forbidden|http:BadRequest|http:InternalServerError|
+            http:ServiceUnavailable {
+
+        authorization:CustomJwtPayload|error userInfo = ctx.getWithType(authorization:HEADER_USER_INFO);
+        if userInfo is error {
+            log:printError("User information header not found!", userInfo);
+            return <http:InternalServerError>{body: {message: "User information header not found!"}};
+        }
+        if !authorization:checkPermissions([authorization:authorizedRoles.SALES_ADMIN], userInfo.groups) {
+            return <http:Forbidden>{body: {message: "Only a Sales admin can purge an account's meetings."}};
+        }
+        if !isSalesforceId(id) {
+            return <http:BadRequest>{body: {message: "accountId must be a 15 or 18 character Salesforce id."}};
+        }
+        string accountId = toEighteenCharId(id);
+        if 'limit < 1 || 'limit > 10 || afterMeetingId < 0 {
+            return <http:BadRequest>{body: {message: "limit must be 1-10 and afterMeetingId >= 0."}};
+        }
+        // Without echo-backend the MEDDPICC data would be left behind while the meeting ids that
+        // reach it are deleted here, so refuse up front rather than purge half.
+        if !dryRun && !echobackend:isConfigured() {
+            return <http:ServiceUnavailable>{
+                body: {message: "echo-backend is not configured, so its MEDDPICC data cannot be erased."}
+            };
+        }
+
+        database:AccountPurgeCandidate[]|error candidates =
+            database:fetchAccountPurgeCandidates(accountId, afterMeetingId, 'limit);
+        if candidates is error {
+            string customError = "Error occurred while finding the account's meetings to purge!";
+            log:printError(customError, candidates);
+            return <http:InternalServerError>{body: {message: customError}};
+        }
+        string[]|error pendingOpportunityIds = database:fetchAccountPendingLinkOpportunities(accountId);
+        if pendingOpportunityIds is error {
+            string customError = "Error occurred while reading the account's pending meeting links!";
+            log:printError(customError, pendingOpportunityIds);
+            return <http:InternalServerError>{body: {message: customError}};
+        }
+        boolean lastBatch = candidates.length() < 'limit;
+
+        AccountPurgeItem[] items = [];
+        // The meetings whose files are all gone, which go on to echo-backend and the database.
+        AccountPurgeItem[] filesDeleted = [];
+        string[] opportunityIds = [...pendingOpportunityIds];
+        foreach database:AccountPurgeCandidate candidate in candidates {
+            string[]|error fileIds = accountMeetingFileIds(candidate);
+            if fileIds is error {
+                log:printError(string `Account purge: could not read the files of meeting ${candidate.meetingId}.`,
+                        fileIds);
+                items.push({
+                    meetingId: candidate.meetingId,
+                    startTime: candidate.startTime,
+                    files: 0,
+                    filesAlreadyGone: 0,
+                    status: DRIVE_DELETE_FAILED
+                });
+                continue;
+            }
+            AccountPurgeItem item = {
+                meetingId: candidate.meetingId,
+                startTime: candidate.startTime,
+                files: fileIds.length(),
+                filesAlreadyGone: 0,
+                status: WOULD_PURGE
+            };
+            items.push(item);
+            string? opportunityId = candidate.opportunityId;
+            if opportunityId is string && opportunityIds.indexOf(opportunityId) == () {
+                opportunityIds.push(opportunityId);
+            }
+            if dryRun {
+                continue;
+            }
+            [int, boolean] [alreadyGone, allDeleted] = deleteMeetingFiles(candidate.meetingId, fileIds);
+            item.filesAlreadyGone = alreadyGone;
+            if !allDeleted {
+                item.status = DRIVE_DELETE_FAILED;
+                continue;
+            }
+            filesDeleted.push(item);
+        }
+
+        int? nextAfterMeetingId = lastBatch ? () : candidates[candidates.length() - 1].meetingId;
+        if dryRun {
+            int? upcomingMeetings = ();
+            if lastBatch {
+                int|error upcoming = database:countAccountUpcomingMeetings(accountId);
+                if upcoming is error {
+                    log:printError("Account purge: could not count the account's upcoming meetings.", upcoming);
+                } else {
+                    upcomingMeetings = upcoming;
+                }
+            }
+            log:printInfo(string `Account purge dry run by ${userInfo.email}: ${items.length()} meeting(s).`);
+            return {
+                accountId,
+                dryRun,
+                meetings: items,
+                echoOpportunityIds: [],
+                pendingLinksDeleted: (),
+                upcomingMeetings,
+                nextAfterMeetingId
+            };
+        }
+
+        // Called on every batch, even one with no meetings left: echo-backend also erases the
+        // Opportunities it has recorded under the account, which meet-app may never have seen.
+        int[] purgeMeetingIds = from AccountPurgeItem item in filesDeleted
+            select item.meetingId;
+        echobackend:AccountPurgeResult|error echoResult =
+            echobackend:purgeAccount(accountId, purgeMeetingIds, opportunityIds);
+        string[] echoOpportunityIds = [];
+        if echoResult is error {
+            log:printError(string `Account purge: echo-backend could not erase the analysis of ` +
+                    string `${purgeMeetingIds.length()} meeting(s).`, echoResult);
+            foreach AccountPurgeItem item in filesDeleted {
+                item.status = ECHO_PURGE_FAILED;
+            }
+        } else {
+            echoOpportunityIds = echoResult.opportunityIds;
+            foreach AccountPurgeItem item in filesDeleted {
+                boolean|error deleted = database:deleteAccountMeeting(item.meetingId, accountId);
+                if deleted is error {
+                    log:printError(string `Account purge: could not delete meeting ${item.meetingId}.`, deleted);
+                    item.status = DB_DELETE_FAILED;
+                    continue;
+                }
+                item.status = PURGED;
+            }
+            // echo-backend's poll reads the meeting rows, so it could have queued a new run for
+            // a meeting between the purge above and the delete. Its transcript is gone from
+            // Drive, so such a run holds no content, but erase it too. Safe to repeat.
+            int[] deletedMeetingIds = from AccountPurgeItem item in filesDeleted
+                where item.status == PURGED
+                select item.meetingId;
+            if deletedMeetingIds.length() > 0 {
+                echobackend:AccountPurgeResult|error sweep =
+                    echobackend:purgeAccount(accountId, deletedMeetingIds, opportunityIds);
+                if sweep is error {
+                    log:printWarn(string `Account purge: the follow-up echo-backend purge of ` +
+                            string `${deletedMeetingIds.length()} meeting(s) failed; only an analysis run ` +
+                            "started in between, which has no transcript to read, could be left.", sweep);
+                }
+            }
+        }
+
+        int? pendingLinksDeleted = ();
+        int? upcomingMeetings = ();
+        // The link choices hold Opportunity ids echo-backend needs, so they go only once it has
+        // erased those.
+        if lastBatch && echoResult !is error {
+            int|error deletedLinks = database:deleteAccountPendingLinks(accountId);
+            if deletedLinks is error {
+                log:printError("Account purge: could not delete the account's pending meeting links.", deletedLinks);
+            } else {
+                pendingLinksDeleted = deletedLinks;
+            }
+        }
+        if lastBatch {
+            int|error upcoming = database:countAccountUpcomingMeetings(accountId);
+            if upcoming is error {
+                log:printError("Account purge: could not count the account's upcoming meetings.", upcoming);
+            } else {
+                upcomingMeetings = upcoming;
+            }
+        }
+
+        int purged = items.filter(item => item.status == PURGED).length();
+        log:printInfo(string `Account purge by ${userInfo.email}: ${purged} of ${items.length()} meeting(s) ` +
+                string `purged, ${echoOpportunityIds.length()} opportunity(ies) erased in echo-backend.`);
+        return {
+            accountId,
+            dryRun,
+            meetings: items,
+            echoOpportunityIds,
+            pendingLinksDeleted,
+            upcomingMeetings,
+            nextAfterMeetingId
         };
     }
 
